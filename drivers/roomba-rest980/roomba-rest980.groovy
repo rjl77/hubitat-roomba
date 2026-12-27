@@ -1,11 +1,13 @@
 /**
  *  Roomba (Rest980 Enhanced) — Hubitat Driver
- *  Version: 1.5.0 — Modified by rjl77 on 2026-12-27
+ *  Version: 1.6.0 — Modified by rjl77 on 2026-12-27
  *  Autor: Ricardo Nogueira Garcia
  *  Repositório: https://github.com/rngarcia/hubitat
  *  Gostou? Buy me a beer: https://www.paypal.com/donate/?business=rngarcia%40gmail.com&currency_code=USD
  *
  *  Changelog:
+ *  v1.6.0 (2026-12-27) - rjl77
+ *    - Local JSON configuration backup, validation and restore via Hubitat File Manager.
  *  v1.5.0 (2026-12-27) - rjl77
  *    - Added completion-gated queue, busy mode and Clear Queue button.
  *  v1.4.0 (2026-12-27) - rjl77
@@ -37,6 +39,7 @@
  */
 
 import groovy.json.JsonSlurper
+import groovy.json.JsonOutput
 import java.text.SimpleDateFormat
 
 metadata {
@@ -64,6 +67,10 @@ metadata {
         attribute "rawPhase", "string"         // raw cleanMissionStatus.phase
         attribute "availableRooms", "string"
         attribute "mapStatus", "string"
+        attribute "configurationStatus", "string"
+        command "exportConfiguration"
+        command "validateConfiguration", [[name: "Backup filename or JSON", type: "STRING"]]
+        command "importConfiguration", [[name: "Replace configuration from filename or JSON", type: "STRING"]]
         attribute "availableFavorites", "string"
         attribute "lastJobResult", "string"
         attribute "queueStatus", "string"
@@ -290,6 +297,141 @@ private void processState(def data) {
     roombaTile(status, bat ?: 0, mssnM)
 
     state.lastStatus = status
+}
+
+/* -------------------------- Local configuration backup -------------------------- */
+
+private void configurationResult(String message, boolean failed = false) {
+    if (failed) log.warn message
+    else if (infoEnable) log.info message
+    sendIfChanged("configurationStatus", message)
+}
+
+// Schema 1 contains only the four registries. Check every nested field before
+// serialization as well as on import so added state fields cannot leak into files.
+private boolean exactFields(def item, List fields) {
+    return item instanceof Map && item.size() == fields.size() && fields.every { item.containsKey(it) }
+}
+
+private boolean backupName(def value) {
+    return value instanceof String && value == value.trim() && validRoomName(value) &&
+        !value.contains("<") && !value.contains(">")
+}
+
+private String configurationProblem(def config) {
+    if (!exactFields(config, ["schemaVersion","smartMap","rooms","favorites","favoriteButtons"]) ||
+        config.schemaVersion != 1) return "Expected a Roomba schema 1 backup."
+    def smart = config.smartMap
+    if (!exactFields(smart, ["pmapId","userPmapvId"]) || !validId(smart.pmapId) ||
+        !validId(smart.userPmapvId)) return "Missing or invalid Smart Map."
+    if (!(config.rooms instanceof Map) || !(config.favorites instanceof Map) ||
+        !(config.favoriteButtons instanceof Map)) return "Invalid configuration registries."
+
+    Set ids = [] as Set
+    for (def key in config.rooms.keySet()) {
+        def room = config.rooms[key]
+        if (!exactFields(room, ["name","regionId","type","pmapId"]) ||
+            !backupName(room.name) || key != room.name.toLowerCase() || room.pmapId != smart.pmapId ||
+            room.type != "rid" || !(room.regionId instanceof String) ||
+            !(room.regionId ==~ /[0-9]+/) || !ids.add(room.regionId)) return "Invalid or duplicate room mapping."
+    }
+    for (def key in config.favorites.keySet()) {
+        def favorite = config.favorites[key]
+        if (!exactFields(favorite, ["name","labels","mission"]) || !backupName(favorite.name) ||
+            key != favorite.name.toLowerCase()) return "Invalid Favorite name or fields."
+        def mission = favorite.mission
+        if (!exactFields(mission, ["ordered","pmap_id","user_pmapv_id","regions"]) ||
+            mission.ordered != 1 || mission.pmap_id != smart.pmapId || !validId(mission.user_pmapv_id) ||
+            !(mission.regions instanceof List) || !mission.regions ||
+            !(favorite.labels instanceof List) || favorite.labels.size() != mission.regions.size() ||
+            !favorite.labels.every { backupName(it) } ||
+            favorite.labels.collect { it.toLowerCase() }.toSet().size() != favorite.labels.size())
+            return "Invalid Favorite mission or room list."
+        // A snapshot may outlive a deleted or renamed room. Preserve its own IDs.
+        Set regions = [] as Set
+        for (def region in mission.regions) {
+            if (!exactFields(region, ["type","region_id"]) || region.type != "rid" ||
+                !(region.region_id instanceof String) || !(region.region_id ==~ /[0-9]+/) ||
+                !regions.add(region.region_id)) return "Invalid or duplicate Favorite region."
+        }
+    }
+    for (def slot in config.favoriteButtons.keySet()) {
+        def key = config.favoriteButtons[slot]
+        if (!(slot ==~ /[1-8]/) || !(key instanceof String) || !config.favorites.containsKey(key))
+            return "Invalid button number or unknown Favorite."
+    }
+    return null
+}
+
+def exportConfiguration() {
+    Map config = [schemaVersion:1, smartMap:state.smartMap, rooms:state.rooms,
+        favorites:state.favorites, favoriteButtons:state.favoriteButtons ?: [:]]
+    String problem = configurationProblem(config)
+    if (problem) {
+        configurationResult("Export failed. ${problem}", true)
+        return
+    }
+    String filename = "roomba-${device.id}-${now()}.json"
+    try {
+        byte[] bytes = JsonOutput.toJson(config).getBytes("UTF-8")
+        uploadHubFile(filename, bytes)
+    } catch (ignored) {
+        configurationResult("Export failed. Check Hubitat File Manager.", true)
+        return
+    }
+    configurationResult("Exported ${filename}")
+}
+
+def validateConfiguration(String source) { readConfiguration(source, false) }
+def importConfiguration(String source) { readConfiguration(source, true) }
+
+private void readConfiguration(String source, boolean apply) {
+    String raw = source?.trim()
+    if (!raw || (!raw.startsWith("{") && !(raw ==~ /roomba-[0-9]+-[0-9]+\.json/))) {
+        configurationResult("Enter a generated backup filename or JSON object.", true)
+        return
+    }
+    def config
+    try {
+        if (!raw.startsWith("{")) raw = new String(downloadHubFile(raw), "UTF-8").trim()
+        if (!raw.endsWith("}")) {
+            configurationResult("Incomplete backup JSON.", true)
+            return
+        }
+        config = parseJson(raw)
+        String problem = configurationProblem(config)
+        if (problem) {
+            configurationResult(problem, true)
+            return
+        }
+    } catch (ignored) {
+        configurationResult("Cannot read backup. Check the filename or JSON.", true)
+        return
+    }
+    if ((state.smartMap && state.smartMap.pmapId != config.smartMap.pmapId) ||
+        (state.reportedMaps && !state.reportedMaps.containsKey(config.smartMap.pmapId))) {
+        configurationResult("Backup map differs from this device. Check showMap.", true)
+        return
+    }
+    String summary = "${config.rooms.size()} rooms, ${config.favorites.size()} Favorites, ${config.favoriteButtons.size()} buttons"
+    if (!apply) {
+        String warning = state.smartMap && state.smartMap.userPmapvId != config.smartMap.userPmapvId ?
+            " Mission version will change." : ""
+        configurationResult("Valid: ${summary}. Import replaces the configuration.${warning}")
+        return
+    }
+    if (state.activeJob || state.waitingJobs || state.checkToken || state.pendingJobUntil || state.pendingCapture) {
+        configurationResult("Restore blocked during a job, queued request or capture.", true)
+        return
+    }
+    state.smartMap = config.smartMap
+    state.rooms = config.rooms
+    state.favorites = config.favorites
+    state.favoriteButtons = config.favoriteButtons
+    publishRooms()
+    publishFavorites()
+    publishMapStatus()
+    configurationResult("Restored ${summary}. Verify dashboard button labels.")
 }
 
 /* ------------------------- Single-map room registry ------------------------- */
