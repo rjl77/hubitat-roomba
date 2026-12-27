@@ -1,7 +1,37 @@
-# Roomba (Rest980 Enhanced) — v1.5.0 development
+# Roomba (Rest980 Enhanced) — v1.6.0 development
 
 This single-map driver supports named rooms, ordered cleaning and reusable local Favorites.
 Capturing native iRobot Favorites directly is planned for later.
+
+## Back up and restore configuration
+
+Use the device commands after configuring a map. File export uses Hubitat File Manager
+on platform 2.3.4.132 or later. These commands send no robot requests.
+
+1. Run **Export Configuration**. Find the generated filename in `configurationStatus`,
+   for example `roomba-42-1798400000000.json`. Download it from **Settings → File Manager**
+   for an off-hub copy. Keep the original filename and treat the file as private.
+2. To restore, upload the file to the destination hub's File Manager or copy the JSON
+   text. Run **Validate Configuration** with the filename or JSON. Check the counts and
+   any mission version warning. This does not replace the saved configuration.
+3. Back up the destination first. **Import Configuration** takes the same input,
+   validates it again and **replaces** the Smart Map, rooms, Favorite snapshots and
+   button assignments together. Wait until tracked jobs, queued work and captures finish.
+4. Verify `showMap()`, `listRooms()`, `listFavorites()` and the `favoriteButtons` state
+   against your dashboard labels before pressing any job button.
+
+Schema 1 excludes server preferences, credentials, observed map revisions, timers,
+job history, queue contents and dashboard layout. Configure the Rest980 endpoint
+separately on a new device. The driver rejects a different known map ID. Restoring
+an older version of the same map cannot verify physical room boundaries. Check the
+stored IDs after map edits. Favorites keep their original region IDs and versions.
+
+Offline tests from the repository root use a simulated hub and File Manager.
+
+```sh
+groovy drivers/roomba-rest980/tests/RoomJobs.groovy
+groovy drivers/roomba-rest980/tests/Configuration.groovy
+```
 
 ## Ordered cleaning and reusable groups
 
