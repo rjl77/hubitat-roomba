@@ -1,11 +1,20 @@
 /**
- *  Roomba (Rest980 Standalone) — Hubitat Driver
- *  Versão: 1.1.0 — Build: 2026-11-04
+ *  Roomba (Rest980 Enhanced) — Hubitat Driver
+ *  Version: 1.5.0 — Modified by rjl77 on 2026-12-27
  *  Autor: Ricardo Nogueira Garcia
  *  Repositório: https://github.com/rngarcia/hubitat
  *  Gostou? Buy me a beer: https://www.paypal.com/donate/?business=rngarcia%40gmail.com&currency_code=USD
  *
  *  Changelog:
+ *  v1.5.0 (2026-12-27) - rjl77
+ *    - Added completion-gated queue, busy mode and Clear Queue button.
+ *  v1.4.0 (2026-12-27) - rjl77
+ *    - Numbered dashboard buttons for local Favorites and robot controls.
+ *  v1.3.0 (2026-12-27) - rjl77
+ *    - Ordered room cleaning and reusable local Favorites via asynchronous JSON POST.
+ *  v1.2.0 (2026-12-27) - rjl77
+ *    - Added read-only Smart Map capture and persistent named room management.
+ *    - Separate enhanced driver identity. Original controls and polling retained.
  *  v1.1.0 (2026-11-04) - RNG
  *    - Corrige o agendamento: intervalos de 60 s ou mais geravam uma expressao cron invalida (incremento > 59);
  *      agora usa minutos a partir de 60 s (padrao 60 s)
@@ -31,14 +40,16 @@ import groovy.json.JsonSlurper
 import java.text.SimpleDateFormat
 
 metadata {
-    definition(name: "Roomba (Rest980 Standalone)", namespace: "rng", author: "Ricardo Nogueira Garcia",
-        importUrl: "https://raw.githubusercontent.com/rngarcia/hubitat/main/drivers/roomba-rest980/roomba-rest980.groovy"
+    definition(name: "Roomba (Rest980 Enhanced)", namespace: "rjl77", author: "Ricardo Nogueira Garcia, rjl77",
+        importUrl: "https://raw.githubusercontent.com/rjl77/hubitat-roomba/main/drivers/roomba-rest980/roomba-rest980.groovy"
     ) {
         capability "Battery"
         capability "Actuator"
         capability "Switch"
         capability "Refresh"
         capability "Initialize"
+        capability "PushableButton"
+        command "assignFavoriteButton", [[name: "Button (1-8)", type: "NUMBER"], [name: "Favorite name", type: "STRING"]]
 
         attribute "cleanStatus", "string"      // cleaning, docking, charging, idle, error, dead, stopped
         attribute "RoombaTile", "string"       // HTML tile string for dashboards
@@ -51,6 +62,29 @@ metadata {
         attribute "tankStatus", "string"       // good/empty/missing/unknown
         attribute "notReadyCode", "string"     // error code if any
         attribute "rawPhase", "string"         // raw cleanMissionStatus.phase
+        attribute "availableRooms", "string"
+        attribute "mapStatus", "string"
+        attribute "availableFavorites", "string"
+        attribute "lastJobResult", "string"
+        attribute "queueStatus", "string"
+        attribute "currentJob", "string"
+        attribute "nextJob", "string"
+        attribute "jobsRemaining", "number"
+        command "clearQueue"
+
+        command "cleanRoom", [[name: "Room name", type: "STRING"]]
+        command "cleanRooms", [[name: "Rooms in order (comma-separated)", type: "STRING"]]
+        command "createFavorite", [[name: "Favorite name", type: "STRING"], [name: "Rooms in order (comma-separated)", type: "STRING"]]
+        command "runFavorite", [[name: "Favorite name", type: "STRING"]]
+        command "deleteFavorite", [[name: "Favorite name", type: "STRING"]]
+        command "listFavorites"
+
+        command "captureMap"
+        command "showMap"
+        command "captureRooms", [[name: "Room names in app order (comma-separated)", type: "STRING"]]
+        command "addRoom", [[name: "Room name", type: "STRING"], [name: "Region ID", type: "STRING"]]
+        command "deleteRoom", [[name: "Room name", type: "STRING"]]
+        command "listRooms"
 
         command "start"
         command "stop"
@@ -69,6 +103,7 @@ metadata {
         input "pollSeconds", "number", title: "Polling interval (seconds, 5 to 3600)", required: true, defaultValue: 60, range: "5..3600"
         input "logEnable", "bool", title: "Enable debug logging (turns off after 30 min)", required: true, defaultValue: false
         input "infoEnable", "bool", title: "Enable info logging", required: true, defaultValue: true
+        input "busyMode", "enum", title: "When cleaning is in progress", options: ["Queue","Ignore","Replace"], defaultValue: "Queue"
     }
 }
 
@@ -93,6 +128,15 @@ def initialize() {
     state.lastSeenMs = state.lastSeenMs ?: 0L
     state.lastStatus = state.lastStatus ?: "idle"
     state.failCount = 0
+    state.pendingCapture = null
+    sendIfChanged("numberOfButtons", 13)
+    if (state.activeJob || state.checkToken || state.waitingJobs) cancelJobs("Reinitialized. Queue cleared.")
+    if (!device.currentValue("lastJobResult")) sendIfChanged("lastJobResult", "No job submitted")
+    if (state.rooms == null) state.rooms = [:]
+    if (state.favorites == null) state.favorites = [:]
+    publishFavorites()
+    publishRooms()
+    publishMapStatus()
 
     // first refresh shortly after, outside of installed()/updated()
     runIn(2, "refresh")
@@ -122,11 +166,11 @@ def logsOff() {
 def on() { start() }
 def off() { stop() }
 
-def start()  { action("/api/local/action/start",  true) }
-def stop()   { action("/api/local/action/stop",   true) }
+def start()  { cancelJobs("Manual start"); action("/api/local/action/start", true) }
+def stop()   { cancelJobs("Stop requested"); action("/api/local/action/stop", true) }
 def pause()  { action("/api/local/action/pause",  true) }
 def resume() { action("/api/local/action/resume", true) }
-def dock()   { action("/api/local/action/dock",   true) }
+def dock()   { cancelJobs("Dock requested"); action("/api/local/action/dock", true) }
 
 def setCarpetBoost(String mode) {
     if (!mode) return
@@ -195,15 +239,20 @@ def handleState(resp, data) {
     state.failCount = 0
     state.lastSeenMs = now()
     processState(json)
+    sendIfChanged("numberOfButtons", 13)
+    trackJob(json)
+    publishQueue()
 }
 
 private void pollFailed(String why) {
     Integer n = safeInt(state.failCount, 0) + 1
     state.failCount = n
+    if (n >= 3 && (state.activeJob || state.checkToken)) cancelJobs("Lost contact. Queue cleared.")
     if (n == 1 || n % 10 == 0) log.warn "${device.displayName}: Rest980 poll failed (${why}), consecutive failures: ${n}"
 }
 
 private void processState(def data) {
+    observeMaps(data.pmaps)
     // Basic identity
     safeSend("robotName", data?.name?.toString())
     safeSend("robotSku", data?.sku?.toString())
@@ -241,6 +290,525 @@ private void processState(def data) {
     roombaTile(status, bat ?: 0, mssnM)
 
     state.lastStatus = status
+}
+
+/* ------------------------- Single-map room registry ------------------------- */
+
+private boolean validId(def value) {
+    return value instanceof String && value ==~ /[A-Za-z0-9_-]+/
+}
+
+private boolean validRoomName(String value) {
+    return value && !(value =~ /[,\p{Cntrl}]/)
+}
+
+private void publishRooms() {
+    def names = (state.rooms ?: [:]).values().collect { it.name }.sort()
+    sendIfChanged("availableRooms", names.join(", "))
+}
+
+private void publishMapStatus() {
+    def id = state.smartMap?.pmapId
+    def status = !id ? "unconfigured" :
+        (state.reportedMaps && !state.reportedMaps.containsKey(id) ? "reviewRequired" : "configured")
+    sendIfChanged("mapStatus", status)
+}
+
+// pmaps reports revisions that can differ from the working user_pmapv_id.
+private void observeMaps(def entries) {
+    if (!(entries instanceof List) || !entries) return
+    Map maps = [:]
+    for (def entry in entries) {
+        if (!(entry instanceof Map) || entry.size() != 1) return
+        entry.each { id, version ->
+            if (validId(id) && validId(version)) maps[id] = version
+        }
+    }
+    if (maps.size() != entries.size() || maps == state.reportedMaps) return
+    state.reportedMaps = maps
+    publishMapStatus()
+}
+
+def showMap() {
+    log.info "Configured map: ${state.smartMap?.pmapId ?: 'none'}, mission version: ${state.smartMap?.userPmapvId ?: 'none'}, last reported maps: ${state.reportedMaps ?: 'none'}"
+}
+
+def listRooms() {
+    def rows = (state.rooms ?: [:]).values().collect { "${it.name} (${it.regionId})".toString() }.sort()
+    log.info "Registered rooms: ${rows.join(', ') ?: 'none'}"
+}
+
+def addRoom(String name, String regionId) {
+    if (!state.smartMap?.pmapId) {
+        log.warn "Capture a map before adding rooms."
+        return
+    }
+    name = name?.trim()
+    regionId = regionId?.trim()
+    if (!validRoomName(name) || !(regionId ==~ /[0-9]+/)) {
+        log.warn "Enter one room name and a numeric region ID."
+        return
+    }
+    saveRooms(state.smartMap, [name], [regionId])
+}
+
+def deleteRoom(String name) {
+    Map rooms = (state.rooms ?: [:]) + [:]
+    if (!rooms.remove(name?.trim()?.toLowerCase())) {
+        log.warn "Unknown room. Use listRooms to check registered names."
+        return
+    }
+    state.pendingCapture = null
+    state.rooms = rooms
+    publishRooms()
+}
+
+def captureMap() { requestCapture([]) }
+
+def captureRooms(String names) {
+    def labels = (names ?: "").split(",", -1).collect { it.trim() }
+    if (!labels.every { validRoomName(it) } || labels.collect { it.toLowerCase() }.toSet().size() != labels.size()) {
+        log.warn "Provide unique, nonempty room names in app order."
+        return
+    }
+    requestCapture(labels)
+}
+
+private void requestCapture(List labels) {
+    if (!restIP || !restPort) {
+        log.warn "Set the Rest980 server and port before capture."
+        return
+    }
+    Long token = (state.captureSequence ?: 0L) + 1L
+    state.captureSequence = token
+    state.pendingCapture = token
+    try {
+        asynchttpGet("handleCapture", [
+            uri: "http://${restIP}:${restPort}", path: "/api/local/info/state",
+            contentType: "application/json", timeout: 10
+        ], [token: token, labels: labels])
+    } catch (ignored) {
+        state.pendingCapture = null
+        log.warn "Could not request capture. Check Rest980 connectivity."
+    }
+}
+
+def handleCapture(resp, data) {
+    if (!state.pendingCapture || state.pendingCapture != data?.token) return
+    state.pendingCapture = null
+    def snapshot
+    try {
+        if (resp.hasError() || resp.status != 200) {
+            log.warn "Rest980 capture failed. Check the server and retry."
+            return
+        }
+        try { snapshot = resp.json } catch (ignored) { snapshot = new JsonSlurper().parseText(resp.data) }
+    } catch (ignored) {
+        log.warn "Cannot read Rest980 capture response."
+        return
+    }
+    if (!(snapshot instanceof Map) || !activeAppMission(snapshot.cleanMissionStatus, snapshot.lastCommand)) {
+        log.warn "Capture requires an active room cleaning started in the iRobot app. Retry during cleaning."
+        return
+    }
+    def cmd = snapshot.lastCommand
+    if (!validId(cmd.pmap_id) || !validId(cmd.user_pmapv_id) ||
+        !(cmd.regions instanceof List) || !cmd.regions ||
+        !cmd.regions.every { it instanceof Map && it.type == "rid" && it.region_id instanceof String && it.region_id ==~ /[0-9]+/ }) {
+        log.warn "Missing map identifiers or unsupported regions. Only numbered rid rooms are supported."
+        return
+    }
+    List ids = cmd.regions.collect { it.region_id }
+    List labels = data.labels
+    if (ids.toSet().size() != ids.size() || (labels && (cmd.ordered != 1 || labels.size() != ids.size()))) {
+        log.warn "Use unique regions and ordered cleaning with one name per room. Received ${ids.size()} regions."
+        return
+    }
+    Map config = [pmapId: cmd.pmap_id, userPmapvId: cmd.user_pmapv_id]
+    if (state.smartMap && state.smartMap != config) {
+        if (labels || state.rooms && state.smartMap.pmapId != config.pmapId) {
+            log.warn "Map changed. Check showMap and use captureMap explicitly. Remove old rooms before changing map IDs."
+            return
+        }
+        log.warn "Updating captured map configuration. Verify room assignments."
+    }
+    saveRooms(config, labels, ids)
+    observeMaps(snapshot.pmaps)
+}
+
+private boolean activeAppMission(def mission, def cmd) {
+    if (!(mission instanceof Map) || mission.phase != "run" || mission.cycle != "clean" ||
+        !(cmd instanceof Map) || cmd.command != "start" || cmd.initiator != "rmtApp") return false
+    // Compare robot timestamps in seconds. Mission start can lag the app command.
+    if (!(mission.mssnStrtTm instanceof Number) || !(cmd.time instanceof Number)) return false
+    return cmd.time > 0 && Math.abs(mission.mssnStrtTm.longValue() - cmd.time.longValue()) <= 120L
+}
+
+private void saveRooms(Map config, List labels, List ids) {
+    Map rooms = (state.rooms ?: [:]) + [:]
+    boolean replaced = false
+    labels.eachWithIndex { name, index ->
+        String key = name.toLowerCase()
+        if (rooms.containsKey(key)) replaced = true
+        rooms[key] = [name: name, regionId: ids[index], type: "rid", pmapId: config.pmapId]
+    }
+    if (rooms.values().collect { it.regionId }.toSet().size() != rooms.size()) {
+        log.warn "Region already assigned to another name. Check listRooms before retrying."
+        return
+    }
+    if (replaced) log.warn "Replacing existing room mappings by name."
+    state.pendingCapture = null
+    state.smartMap = config
+    state.rooms = rooms
+    publishRooms()
+    publishMapStatus()
+    if (infoEnable) log.info "Map configured. Saved ${labels.size()} room mappings."
+}
+
+/* ---------------------- Ordered rooms and local Favorites ---------------------- */
+
+private void jobError(String message) {
+    log.warn message
+    sendIfChanged("lastJobResult", message)
+    publishQueue()
+}
+
+private Map resolveRooms(String names) {
+    List labels = []
+    List regions = []
+    for (String entry in (names ?: "").split(",", -1)) {
+        String label = entry.trim()
+        def room = state.rooms?.get(label.toLowerCase())
+        if (!validRoomName(label) || !(room instanceof Map)) {
+            jobError("Empty or unknown room. Check availableRooms.")
+            return null
+        }
+        if (room.pmapId != state.smartMap?.pmapId) {
+            jobError("Room belongs to another map. Verify room assignments.")
+            return null
+        }
+        labels << room.name
+        regions << [region_id: room.regionId, type: room.type]
+    }
+    return [labels: labels, mission: [ordered: 1, pmap_id: state.smartMap?.pmapId,
+        user_pmapv_id: state.smartMap?.userPmapvId, regions: regions]]
+}
+
+// Revalidate saved snapshots at submission and construct only supported fields.
+private Map checkedMission(def mission) {
+    if (!(mission instanceof Map) || mission.ordered != 1 ||
+        !validId(mission.pmap_id) || !validId(mission.user_pmapv_id) ||
+        !(mission.regions instanceof List) || !mission.regions) {
+        jobError("Incomplete mission. Check showMap and the requested rooms.")
+        return null
+    }
+    if (mission.pmap_id != state.smartMap?.pmapId ||
+        mission.user_pmapv_id != state.smartMap?.userPmapvId ||
+        (state.reportedMaps && !state.reportedMaps.containsKey(mission.pmap_id))) {
+        jobError("Map configuration changed. Verify showMap and recreate affected Favorites.")
+        return null
+    }
+    List regions = []
+    for (def region in mission.regions) {
+        if (!(region instanceof Map) || region.type != "rid" ||
+            !(region.region_id instanceof String) || !(region.region_id ==~ /[0-9]+/)) {
+            jobError("Invalid room region. Check listRooms.")
+            return null
+        }
+        regions << [region_id: region.region_id, type: "rid"]
+    }
+    if (regions.collect { it.region_id }.toSet().size() != regions.size()) {
+        jobError("Specify each room only once.")
+        return null
+    }
+    return [ordered: 1, pmap_id: mission.pmap_id, user_pmapv_id: mission.user_pmapv_id, regions: regions]
+}
+
+def cleanRoom(String name) {
+    if (!validRoomName(name?.trim())) {
+        jobError("Enter one room name. Use cleanRooms for multiple rooms.")
+        return
+    }
+    cleanRooms(name)
+}
+
+def cleanRooms(String names) {
+    Map job = resolveRooms(names)
+    if (job) submitMission(job.mission, job.labels.join(", "))
+}
+
+private void publishFavorites() {
+    def names = (state.favorites ?: [:]).values().collect { it.name }.sort()
+    sendIfChanged("availableFavorites", names.join(", "))
+}
+
+def createFavorite(String name, String names) {
+    name = name?.trim()
+    if (!validRoomName(name)) {
+        jobError("Enter a Favorite name without commas.")
+        return
+    }
+    Map job = resolveRooms(names)
+    if (!job) return
+    Map mission = checkedMission(job.mission)
+    if (!mission) return
+    String key = name.toLowerCase()
+    Map favorites = (state.favorites ?: [:]) + [:]
+    if (favorites.containsKey(key)) log.warn "Replacing Favorite: ${name}"
+    favorites[key] = [name: name, labels: job.labels, mission: mission]
+    state.favorites = favorites
+    publishFavorites()
+    if (infoEnable) log.info "Saved Favorite ${name}: ${job.labels.join(', ')}"
+}
+
+def listFavorites() {
+    def rows = (state.favorites ?: [:]).values().collect {
+        "${it.name}: ${it.labels.join(' -> ')}".toString()
+    }.sort()
+    log.info "Local Favorites: ${rows.join(' | ') ?: 'none'}"
+}
+
+def deleteFavorite(String name) {
+    Map favorites = (state.favorites ?: [:]) + [:]
+    if (!favorites.remove(name?.trim()?.toLowerCase())) {
+        jobError("Unknown Favorite. Check availableFavorites.")
+        return
+    }
+    state.favorites = favorites
+    state.favoriteButtons = (state.favoriteButtons ?: [:]).findAll { k, v -> favorites.containsKey(v) }
+    publishFavorites()
+}
+
+// Keep dashboard assignments stable when Favorites are added, sorted or removed.
+def assignFavoriteButton(buttonNumber, String name) {
+    Integer slot = safeInt(buttonNumber, 0)
+    String key = name?.trim()?.toLowerCase()
+    if (slot < 1 || slot > 8 || !key || !state.favorites?.containsKey(key)) {
+        log.warn "Choose button 1 through 8 and an existing Favorite."
+        return
+    }
+    Map bindings = (state.favoriteButtons ?: [:]) + [:]
+    bindings[slot.toString()] = key
+    state.favoriteButtons = bindings
+    sendIfChanged("numberOfButtons", 13)
+    if (!device.currentValue("lastJobResult")) sendIfChanged("lastJobResult", "No job submitted")
+    if (infoEnable) log.info "Assigned button ${slot} to ${state.favorites[key].name}"
+}
+
+def push(buttonNumber) {
+    Integer slot = safeInt(buttonNumber, 0)
+    String key = state.favoriteButtons?.get(slot.toString())
+    if (slot < 1 || slot > 13 || (slot <= 8 && !key)) {
+        jobError("Unassigned dashboard button.")
+        return
+    }
+    sendEvent(name: "pushed", value: slot, isStateChange: true)
+    switch (slot) {
+        case 9: pause(); break
+        case 10: resume(); break
+        case 11: stop(); break
+        case 12: dock(); break
+        case 13: clearQueue(); break
+        default: runFavorite(key)
+    }
+}
+
+def runFavorite(String name) {
+    def favorite = state.favorites?.get(name?.trim()?.toLowerCase())
+    if (!(favorite instanceof Map)) {
+        jobError("Unknown Favorite. Check availableFavorites.")
+        return
+    }
+    submitMission(favorite.mission, favorite.name)
+}
+
+private void publishQueue() {
+    List waiting = state.waitingJobs ?: []
+    String current = state.activeJob?.label ?: "None"
+    String next = waiting ? waiting[0].label : "None"
+    sendIfChanged("currentJob", current)
+    sendIfChanged("nextJob", next)
+    sendIfChanged("jobsRemaining", waiting.size())
+    String summary = waiting ? "${current} / Next: ${next} (${waiting.size()})" :
+        (state.activeJob ? current : (device.currentValue("lastJobResult") ?: "Queue empty"))
+    // Dashboard attribute tiles render HTML.
+    sendIfChanged("queueStatus", summary.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;"))
+}
+
+def clearQueue() {
+    state.waitingJobs = []
+    state.checkToken = null
+    sendIfChanged("lastJobResult", "Queue cleared")
+    publishQueue()
+}
+
+private void cancelJobs(String reason) {
+    state.activeJob = null
+    state.waitingJobs = []
+    state.checkToken = null
+    state.pendingJobUntil = null
+    sendIfChanged("lastJobResult", reason)
+    publishQueue()
+}
+
+private void submitMission(def mission, String label) {
+    Map body = checkedMission(mission)
+    if (!body) return
+    if (!restIP || !restPort) {
+        jobError("Set the Rest980 server and port before cleaning.")
+        return
+    }
+    String mode = settings?.busyMode ?: "Queue"
+    Map job = [body: body, label: label, mode: mode]
+    if (state.activeJob || state.checkToken) {
+        if (mode == "Replace" && !state.pendingJobUntil && !state.checkToken) {
+            cancelJobs("Replacing job")
+        } else if (mode != "Queue") {
+            jobError("Robot busy or request pending.")
+            return
+        }
+    }
+    List waiting = state.waitingJobs ?: []
+    if (waiting.size() >= 8) {
+        jobError("Queue full (8 waiting jobs).")
+        return
+    }
+    state.waitingJobs = waiting + [job]
+    publishQueue()
+    if (!state.activeJob && !state.checkToken) checkNextJob()
+}
+
+// A fresh read also detects jobs started outside Hubitat between scheduled polls.
+private void checkNextJob() {
+    Long token = (state.checkSequence ?: 0L) + 1L
+    state.checkSequence = token
+    state.checkToken = token
+    state.checkStarted = now()
+    try {
+        asynchttpGet("handleJobCheck", [uri: "http://${restIP}:${restPort}",
+            path: "/api/local/info/state", contentType: "application/json", timeout: 10], [token:token])
+    } catch (ignored) {
+        cancelJobs("State check failed. Queue cleared.")
+    }
+}
+
+private Map missionCounts(def stats) {
+    if (!(stats instanceof Map)) return null
+    def values = [ok: stats.nMssnOk, cancelled: stats.nMssnC, failed: stats.nMssnF]
+    return values.values().every { it instanceof Number && it >= 0 } ? values : null
+}
+
+private boolean readyForJob(Map m) {
+    return m.cycle == "none" && m.phase in ["charge", "stop"] && m.error == 0 && m.notReady == 0
+}
+
+def handleJobCheck(resp, data) {
+    if (!state.checkToken || data?.token != state.checkToken) return
+    state.checkToken = null
+    def snapshot
+    try {
+        if (!resp.hasError() && resp.status == 200) snapshot = resp.json
+    } catch (ignored) { }
+    def m = snapshot instanceof Map ? snapshot.cleanMissionStatus : null
+    Map counts = missionCounts(snapshot instanceof Map ? snapshot.bbmssn : null)
+    if (!(m instanceof Map) || !counts || m.error != 0) {
+        cancelJobs("Cannot confirm mission state. Queue cleared.")
+        return
+    }
+    observeMaps(snapshot.pmaps)
+    List waiting = state.waitingJobs ?: []
+    if (!waiting) return
+    Map job = waiting[0]
+    if (!readyForJob(m)) {
+        if (m.cycle != "clean" || !m.missionId || !(m.phase in ["run","hmMidMsn","charge","stop","hmPostMsn","evac"])) {
+            cancelJobs("Robot unavailable. Queue cleared.")
+            return
+        }
+        if (job.mode == "Queue") {
+            state.activeJob = [label:"Existing mission", counts:counts, id:m.missionId, since:now()]
+            publishQueue()
+            return
+        }
+        if (job.mode != "Replace") {
+            cancelJobs("Ignored while busy")
+            return
+        }
+    }
+    Map body = checkedMission(job.body)
+    if (!body) {
+        cancelJobs("Invalid job or changed map. Queue cleared.")
+        return
+    }
+    state.waitingJobs = waiting.drop(1)
+    state.activeJob = [label:job.label, counts:counts, since:now()]
+    publishQueue()
+    postMission(body, job.label)
+}
+
+// Require exactly one success since dispatch. Docking, pausing and idle alone
+// cannot release a queued job. Unexpected results discard pending starts.
+private void trackJob(def snapshot) {
+    if (state.checkToken && now() - state.checkStarted > 15000L) {
+        cancelJobs("State check expired. Queue cleared.")
+        return
+    }
+    Map current = state.activeJob
+    if (!current) return
+    if (now() - current.since > 43200000L || (state.pendingJobUntil && now() > state.pendingJobUntil)) {
+        cancelJobs("Job confirmation expired. Queue cleared.")
+        return
+    }
+    if (state.pendingJobUntil) return
+    def m = snapshot.cleanMissionStatus
+    Map counts = missionCounts(snapshot.bbmssn)
+    if (!(m instanceof Map) || !counts) return
+    Map baseline = current.counts
+    if (m.error != 0 || counts.cancelled != baseline.cancelled || counts.failed != baseline.failed ||
+        counts.ok < baseline.ok || counts.ok > baseline.ok + 1 ||
+        (m.cycle == "clean" && current.id && m.missionId && current.id != m.missionId)) {
+        cancelJobs("Mission interrupted. Queue cleared.")
+        return
+    }
+    if (m.cycle == "clean" && m.missionId && !current.id) {
+        state.activeJob = current + [id:m.missionId]
+    }
+    if (readyForJob(m) && counts.ok == baseline.ok + 1) {
+        state.activeJob = null
+        sendIfChanged("lastJobResult", "Completed: ${current.label}")
+        publishQueue()
+        if (state.waitingJobs) checkNextJob()
+    } else if (readyForJob(m) && now() - current.since > 120000L) {
+        cancelJobs("Completion unconfirmed. Queue cleared.")
+    }
+}
+
+private void postMission(Map body, String label) {
+    Long token = (state.jobSequence ?: 0L) + 1L
+    state.jobSequence = token
+    state.pendingJobUntil = now() + 15000L
+    try {
+        asynchttpPost("handleJob", [
+            uri: "http://${restIP}:${restPort}", path: "/api/local/action/cleanRoom",
+            requestContentType: "application/json", contentType: "application/json",
+            body: body, timeout: 10
+        ], [token: token, label: label])
+        sendIfChanged("lastJobResult", "Submitting: ${label}")
+    } catch (ignored) {
+        state.pendingJobUntil = null
+        cancelJobs("Submission failed. Queue cleared. Check robot status.")
+    }
+}
+
+def handleJob(resp, data) {
+    if (!state.pendingJobUntil || data?.token != state.jobSequence) return
+    state.pendingJobUntil = null
+    if (!resp || resp.hasError() || resp.status != 200) {
+        cancelJobs("Submission unconfirmed: ${data.label}. Queue cleared.")
+        return
+    }
+    sendIfChanged("lastJobResult", "Submitted: ${data.label}")
+    if (infoEnable) log.info "Submitted cleaning job: ${data.label}"
+    runIn(2, "refresh")
 }
 
 /* ----------------------------- Internals ----------------------------- */
