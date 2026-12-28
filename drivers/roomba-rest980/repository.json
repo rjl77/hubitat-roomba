@@ -1,0 +1,17 @@
+{
+  "author": "rjl77",
+  "gitHubUrl": "https://github.com/rjl77",
+  "packages": [
+    {
+      "id": "edfc9e30-fb38-4356-9825-ab2115a5a392",
+      "name": "Roomba (Rest980 Enhanced)",
+      "category": "Integrations",
+      "location": "https://raw.githubusercontent.com/rjl77/hubitat-roomba/main/drivers/roomba-rest980/packageManifest.json",
+      "description": "Local iRobot Roomba control via Rest980 with ordered rooms, Favorites, dashboard buttons, a job queue and mission history.",
+      "tags": [
+        "LAN",
+        "Appliances"
+      ]
+    }
+  ]
+}

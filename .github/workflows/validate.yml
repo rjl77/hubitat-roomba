@@ -27,16 +27,28 @@ jobs:
           ids, bad = set(), []
           for mf in pathlib.Path(".").glob("*/*/packageManifest.json"):
               m = json.loads(mf.read_text())
+              source_base = base
+              if mf.parent.as_posix() == "drivers/roomba-rest980":
+                  source_base = "https://raw.githubusercontent.com/rjl77/hubitat-roomba/main/"
+                  index = json.loads((mf.parent / "repository.json").read_text())
+                  [package] = index["packages"]
+                  assert package["location"] == source_base + mf.as_posix()
+                  assert package["name"] == m["packageName"]
+                  assert package["id"] != m["drivers"][0]["id"]
               for key in ("drivers", "apps"):
                   for d in m.get(key, []):
                       if d["id"] in ids: bad.append(f"{mf}: id duplicado {d['id']}")
                       ids.add(d["id"])
-                      rel = d["location"].removeprefix(base)
+                      rel = d["location"].removeprefix(source_base)
                       src = pathlib.Path(rel)
                       if not src.exists():
                           bad.append(f"{mf}: arquivo não existe: {rel}")
                           continue
                       code = src.read_text()
+                      if source_base != base:
+                          assert d["location"] == source_base + "drivers/roomba-rest980/roomba-rest980.groovy"
+                          assert f'Version: {m["version"]} ' in code
+                          assert f'definition(name: "{d["name"]}"' in code
                       url = re.search(r"importUrl:\s*['\"]([^'\"]+)", code)
                       if not url or url.group(1) != d["location"]:
                           bad.append(f"{src}: importUrl diferente do location do manifest")

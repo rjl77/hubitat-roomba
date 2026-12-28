@@ -1,4 +1,12 @@
-# Hubitat — drivers by rngarcia
+# Roomba (Rest980 Enhanced) for Hubitat
+
+[Installation and commands](drivers/roomba-rest980/README.md) · [Enhanced driver](drivers/roomba-rest980/roomba-rest980.groovy) · [Roomba HPM manifest](drivers/roomba-rest980/packageManifest.json)
+
+This fork maintains the enhanced Roomba driver in namespace `rjl77`. The separate
+[Roomba package index](drivers/roomba-rest980/repository.json) lists only this driver.
+The catalog below documents the original upstream project.
+
+## Upstream Hubitat drivers by rngarcia
 
 Hubitat Elevation drivers and apps by Ricardo Nogueira Garcia, in one repository and one Hubitat Package Manager (HPM) index.
 
@@ -52,11 +60,6 @@ To install straight from this repository, use **Install → From a URL** with th
 | [Heiman HS2WD-E Siren](drivers/heiman-hs2wd-e-siren) | 1.1.1 | 1 | [packageManifest.json](https://raw.githubusercontent.com/rngarcia/hubitat/main/drivers/heiman-hs2wd-e-siren/packageManifest.json) |
 | [Hikvision Audible Alarm Trigger (ISAPI)](drivers/hikvision-audible-alarm) | 1.5.1 | 1 | [packageManifest.json](https://raw.githubusercontent.com/rngarcia/hubitat/main/drivers/hikvision-audible-alarm/packageManifest.json) |
 
-### Eletrodomésticos
-| Package | Version | Drivers | Manifest |
-|---|---|---|---|
-| [Roomba (Rest980)](drivers/roomba-rest980) | 1.1.0 | 1 | [packageManifest.json](https://raw.githubusercontent.com/rngarcia/hubitat/main/drivers/roomba-rest980/packageManifest.json) |
-
 ### Integrações cloud
 | Package | Version | Drivers | Manifest |
 |---|---|---|---|
@@ -69,6 +72,7 @@ To install straight from this repository, use **Install → From a URL** with th
 
 ### Not in HPM
 - [GiEX Irrigation Valve (sh1btabb)](drivers/giex-irrigation-valve): not maintained; use kkossev's Tuya Zigbee Valve
+- [Roomba (Rest980 Enhanced)](drivers/roomba-rest980): Separate [Roomba HPM index](drivers/roomba-rest980/repository.json) maintained by rjl77.
 - [Tuya Zigbee Water Level Sensor](drivers/tuya-zigbee-water-level): not maintained; use kkossev's Tuya Zigbee Tank Level Monitor
 <!-- PACKAGES:END -->
 

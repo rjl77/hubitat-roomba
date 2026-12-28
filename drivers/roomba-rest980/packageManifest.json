@@ -1,30 +1,28 @@
 {
-  "packageName": "Roomba (Rest980)",
-  "author": "Ricardo Nogueira Garcia",
-  "version": "1.1.0",
-  "minimumHEVersion": "2.3.0",
-  "dateReleased": "2026-11-06",
+  "packageName": "Roomba (Rest980 Enhanced)",
+  "author": "rjl77 and Ricardo Nogueira Garcia",
+  "version": "1.8.0",
+  "minimumHEVersion": "2.3.4.132",
+  "dateReleased": "2026-12-27",
   "category": "Integrations",
   "tags": [
     "LAN",
     "Appliances"
   ],
-  "releaseNotes": "v1.1.0: fixes invalid cron for polling >= 60 s, async HTTP, events only on change, backoff after failures, debug off by default.",
-  "documentationLink": "https://github.com/rngarcia/hubitat/tree/main/drivers/roomba-rest980#readme",
-  "licenseFile": "https://raw.githubusercontent.com/rngarcia/hubitat/main/LICENSE",
+  "releaseNotes": "First enhanced HPM package. Includes ordered room cleaning, local Favorites, dashboard buttons, queue, configuration backup and mission history.",
+  "documentationLink": "https://github.com/rjl77/hubitat-roomba/tree/main/drivers/roomba-rest980#readme",
+  "licenseFile": "https://raw.githubusercontent.com/rjl77/hubitat-roomba/main/LICENSE",
   "drivers": [
     {
-      "id": "72100ccf-ca4c-4c90-bba1-f9bea5ae64c0",
-      "name": "Roomba (Rest980 Standalone)",
-      "namespace": "rng",
-      "location": "https://raw.githubusercontent.com/rngarcia/hubitat/main/drivers/roomba-rest980/roomba-rest980.groovy",
+      "id": "c6a919ce-d76f-4d06-a693-1ad379f8faea",
+      "name": "Roomba (Rest980 Enhanced)",
+      "namespace": "rjl77",
+      "location": "https://raw.githubusercontent.com/rjl77/hubitat-roomba/main/drivers/roomba-rest980/roomba-rest980.groovy",
       "required": true
     }
   ],
   "x-catalog": {
-    "theme": "Eletrodomésticos",
-    "order": 1,
-    "description": "Standalone Roomba driver that talks to a local Rest980 server, with no parent app. Concepts from Aaron Ward's Roomba integration.",
-    "packageId": "05ef8c40-8789-4bad-b678-4124e553bf22"
+    "publish": false,
+    "note": "Separate [Roomba HPM index](drivers/roomba-rest980/repository.json) maintained by rjl77."
   }
 }
