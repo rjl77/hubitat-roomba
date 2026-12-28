@@ -175,3 +175,32 @@ assert posts.size()==7
 d.handleJob([hasError:{true}],posts.last()[2])
 assert !s.activeJob
 println 'Queue checks passed'
+b.settings.busyMode='Queue'
+d.createFavorite('Two rooms','Room 3,Room 1')
+d.assignFavoriteButton(4,'Two rooms')
+before=requests.size()
+d.push('19')
+d.push('29')
+d.push(19)
+assert events.roomSelection=='Room 3, Room 1, Room 5'
+assert events.selectionTile.contains("rr-5")
+d.push(25)
+d.push(25)
+assert events.roomSelection=='Room 3, Room 5, Room 1'
+d.push(14)
+d.push(15)
+assert requests.size()==before && posts.size()==7
+d.push(19)
+d.push(29)
+d.push(15)
+d.push(15)
+assert events.roomSelection=='None' && requests.size()==before+1
+check()
+assert posts.size()==8 && posts.last()[1].body.regions*.region_id==['3','1','5']
+d.push(29)
+d.deleteRoom('Room 5')
+assert events.roomSelection=='None'
+d.deleteRoom('Room 3')
+d.push(19)
+assert events.roomSelection=='None'
+println 'Room picker checks passed'

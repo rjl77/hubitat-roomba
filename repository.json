@@ -153,17 +153,6 @@
       ]
     },
     {
-      "id": "05ef8c40-8789-4bad-b678-4124e553bf22",
-      "name": "Roomba (Rest980)",
-      "category": "Integrations",
-      "location": "https://raw.githubusercontent.com/rngarcia/hubitat/main/drivers/roomba-rest980/packageManifest.json",
-      "description": "Standalone Roomba driver that talks to a local Rest980 server, with no parent app. Concepts from Aaron Ward's Roomba integration.",
-      "tags": [
-        "LAN",
-        "Appliances"
-      ]
-    },
-    {
       "id": "1db3f6cb-1721-4c66-88aa-0efbc126e5be",
       "name": "Tuya IoT Platform (Cloud)",
       "category": "Integrations",

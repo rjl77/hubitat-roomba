@@ -1,7 +1,54 @@
-# Roomba (Rest980 Enhanced) — v1.6.0 development
+# Roomba (Rest980 Enhanced) — v1.8.0
 
 This single-map driver supports named rooms, ordered cleaning and reusable local Favorites.
 Capturing native iRobot Favorites directly is planned for later.
+
+## Installation
+
+Use a Roomba with Smart Map room support and a working local Rest980 server
+with `FIRMWARE_VERSION=2` and `ENABLE_LOCAL=yes`. Keep robot credentials on
+the server. The development setup uses a Roomba i8 and Rest980 3.0.0.
+The driver targets Hubitat 2.3.4.132 or later. The dashboard and history
+require no cloud service. The inherited `RoombaTile` loads icons from GitHub.
+
+For a development checkout, paste the [driver source](roomba-rest980.groovy)
+under **Drivers Code → New Driver**. Use a separate entry from the original
+`rng` driver. After this version reaches `main`, either method below installs it.
+
+- **Hubitat Package Manager → Install → From a URL** — use
+  `https://raw.githubusercontent.com/rjl77/hubitat-roomba/main/drivers/roomba-rest980/packageManifest.json`.
+- **Drivers Code → New Driver → Import** — use
+  `https://raw.githubusercontent.com/rjl77/hubitat-roomba/main/drivers/roomba-rest980/roomba-rest980.groovy`.
+
+Add a virtual device with type **Roomba (Rest980 Enhanced)** or change the
+type of an existing Roomba device to preserve its ID. Record its settings first.
+Enter the Rest980 LAN address and published port (default `3000`), save preferences
+and check battery and `cleanStatus`. Verify existing rules. Keep the original
+driver installed for rollback. Choosing the original package in HPM installs
+the standalone driver. The enhanced package uses namespace `rjl77`.
+
+## Mission history
+
+Run **List Mission History** to see the 20 most recent confirmed results in Logs,
+newest first. **Last Cleaned** takes a registered name such as `Kitchen` and
+updates `roomLastCleaned`. It looks up the last successful job that included
+that region on the same map, even after it rolls out of the 20-entry list.
+Success applies to the entire mission. Individual room coverage is unverified.
+
+| Attribute | Meaning |
+|---|---|
+| `lastMission` | Dashboard summary of the latest confirmed outcome |
+| `lastMissionOutcome`, `lastMissionMinutes` | Completed, Canceled or Failed, and estimated elapsed minutes |
+| `lastSuccessfulJob`, `lastCompletedAt` | Latest successful job and its observed finish time in hub time |
+| `successfulMissions`, `canceledMissions`, `failedMissions` | Robot-reported totals, including missions before installation |
+
+History starts with the first observed cleaning mission. Normal polling must
+see a mission ID during cleaning and the same ID after cleaning with exactly
+one outcome counter increment. Missed or ambiguous transitions may be absent.
+The timer uses the robot start time when plausible, otherwise first observation.
+It includes pauses, docking and polling delay. If the start command is missing
+or stale, a generic entry may be recorded without updating per-room dates.
+History stays in device state and is excluded from configuration exports.
 
 ## Back up and restore configuration
 
@@ -31,6 +78,7 @@ Offline tests from the repository root use a simulated hub and File Manager.
 ```sh
 groovy drivers/roomba-rest980/tests/RoomJobs.groovy
 groovy drivers/roomba-rest980/tests/Configuration.groovy
+groovy drivers/roomba-rest980/tests/History.groovy
 ```
 
 ## Ordered cleaning and reusable groups
@@ -93,6 +141,30 @@ any custom dashboard label manually. Check `favoriteButtons` under State Variabl
 | 11 | Stop |
 | 12 | Dock |
 | 13 | Clear waiting jobs |
+| 14 | Clear picks without changing the queue |
+| 15 | Submit the selected rooms as one ordered job |
+| 16–23 | Add the rooms from Favorite buttons 1–8 respectively |
+| 24 + region ID | Toggle a room (canonical numeric IDs 0–999) |
+
+### Build a single job
+
+In a room picker, tap a group to append its rooms in saved order. Existing picks
+keep their positions. Tap a room to add it, tap again to remove it, or remove
+and re-add it to move it to the end. Check **Cleaning Order** before pressing
+**Start Selected**. The regular Favorite buttons still submit immediately.
+
+For example, a Favorite assigned to button 4 can be added with button 19.
+Follow it with a single room button, then press 15 to request one continuous
+mission subject to the busy mode. Button 14 only clears the draft.
+
+To build a picker on another hub, use Dashboard Button tiles set to Push and
+an Attribute tile showing `selectionTile` (numbered HTML) or `roomSelection`
+(plain text). Use `listRooms()` for the region numbers. The equivalent driver
+commands are `addFavoriteToSelection(name)`, `toggleRoom(name)`, `clearSelection()`
+and `startSelection()`. The draft is shared by everyone using the device.
+Initialization, configuration restore and room edits clear it. Dashboard tiles,
+labels, styling and temporary picks are outside the configuration backup.
+Verify labels after changing room mappings or Favorite button assignments.
 
 The driver handles pushes directly. Do not also bind these buttons to cleaning rules.
 For a separate Rule Machine trigger use **Run Custom Action**, **Actuator**, the Roomba
@@ -101,18 +173,6 @@ Avoid using the Roomba's own switch for a group because On starts generic cleani
 Use `cleanStatus` for robot activity. `lastJobResult` reports submission or validation
 results. Submission does not confirm completion. Check the robot after timeouts before
 retrying. The driver never retries automatically.
-
-## Install the development version
-
-Use a locally configured Rest980 server with firmware API v2 and local access enabled.
-Keep robot credentials on the server. In **Drivers Code → New Driver**, paste the
-[Groovy source](roomba-rest980.groovy) and save it separately from the original driver.
-The import URL targets the fork's `main` branch and will only provide this version after publication.
-The existing package manifest and upstream installation links below install the original driver.
-
-Record the device preferences, change the existing device type to **Roomba (Rest980 Enhanced)**
-and save. Verify the Rest980 host and published port, save preferences and check battery and
-`cleanStatus`. This keeps the device ID. Verify existing rules and retain the original type for rollback.
 
 ## Register rooms
 
@@ -140,22 +200,13 @@ Changing map IDs requires removing old mappings first.
 For a dashboard, `cleanStatus` exposes `cleaning`, `charging` and `docking` (returning home)
 among other states. The existing switch starts a generic cleaning job when turned on.
 
-## Original standalone driver reference
+## Attribution
 
 [![Buy me a beer](https://img.shields.io/badge/Buy%20me%20a%20beer-PayPal-f5a623?logo=paypal&logoColor=white)](https://www.paypal.com/donate/?business=rngarcia%40gmail.com&currency_code=USD)
 
-Standalone Roomba driver that talks to a local Rest980 server, with no parent app. Concepts from Aaron Ward's Roomba integration.
-
-## Installation
-
-**Hubitat Package Manager:** Install → Search by Keywords, search for `Roomba (Rest980)`. Or Install → From a URL with:
-`https://raw.githubusercontent.com/rngarcia/hubitat/main/drivers/roomba-rest980/packageManifest.json`
-
-**Manual:** Drivers Code → New Driver → Import, paste `https://raw.githubusercontent.com/rngarcia/hubitat/main/drivers/roomba-rest980/roomba-rest980.groovy` and Save. Later updates use the same **Import** button.
-
-## Support
-
-If this driver is useful to you, you can [buy me a beer](https://www.paypal.com/donate/?business=rngarcia%40gmail.com&currency_code=USD) 🍺.
+Based on Ricardo Nogueira Garcia's [standalone driver](https://github.com/rngarcia/hubitat/tree/main/drivers/roomba-rest980)
+and concepts from Aaron Ward's Roomba integration. Enhanced by rjl77.
+The donation link above supports the original author.
 
 ## License
 

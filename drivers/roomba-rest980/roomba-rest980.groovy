@@ -1,11 +1,15 @@
 /**
  *  Roomba (Rest980 Enhanced) — Hubitat Driver
- *  Version: 1.6.0 — Modified by rjl77 on 2026-12-27
+ *  Version: 1.8.0 — Modified by rjl77 on 2026-12-27
  *  Autor: Ricardo Nogueira Garcia
  *  Repositório: https://github.com/rngarcia/hubitat
  *  Gostou? Buy me a beer: https://www.paypal.com/donate/?business=rngarcia%40gmail.com&currency_code=USD
  *
  *  Changelog:
+ *  v1.8.0 (2026-12-27) - rjl77
+ *    - Local mission history, outcome counters and last successful room jobs.
+ *  v1.7.0 (2026-12-27) - rjl77
+ *    - Ordered room picker with Favorite expansion and explicit submission.
  *  v1.6.0 (2026-12-27) - rjl77
  *    - Local JSON configuration backup, validation and restore via Hubitat File Manager.
  *  v1.5.0 (2026-12-27) - rjl77
@@ -74,6 +78,23 @@ metadata {
         attribute "availableFavorites", "string"
         attribute "lastJobResult", "string"
         attribute "queueStatus", "string"
+        attribute "successfulMissions", "number"
+        attribute "canceledMissions", "number"
+        attribute "failedMissions", "number"
+        attribute "lastMission", "string"
+        attribute "lastMissionOutcome", "string"
+        attribute "lastMissionMinutes", "number"
+        attribute "lastSuccessfulJob", "string"
+        attribute "lastCompletedAt", "string"
+        attribute "roomLastCleaned", "string"
+        command "listMissionHistory"
+        command "lastCleaned", [[name: "Room name", type: "STRING"]]
+        attribute "roomSelection", "string"
+        attribute "selectionTile", "string"
+        command "toggleRoom", [[name: "Room name", type: "STRING"]]
+        command "addFavoriteToSelection", [[name: "Favorite name", type: "STRING"]]
+        command "clearSelection"
+        command "startSelection"
         attribute "currentJob", "string"
         attribute "nextJob", "string"
         attribute "jobsRemaining", "number"
@@ -136,10 +157,11 @@ def initialize() {
     state.lastStatus = state.lastStatus ?: "idle"
     state.failCount = 0
     state.pendingCapture = null
-    sendIfChanged("numberOfButtons", 13)
+    clearSelection()
     if (state.activeJob || state.checkToken || state.waitingJobs) cancelJobs("Reinitialized. Queue cleared.")
     if (!device.currentValue("lastJobResult")) sendIfChanged("lastJobResult", "No job submitted")
     if (state.rooms == null) state.rooms = [:]
+    publishHistory()
     if (state.favorites == null) state.favorites = [:]
     publishFavorites()
     publishRooms()
@@ -246,7 +268,8 @@ def handleState(resp, data) {
     state.failCount = 0
     state.lastSeenMs = now()
     processState(json)
-    sendIfChanged("numberOfButtons", 13)
+    if (!device.currentValue("selectionTile")) publishSelection()
+    observeHistory(json)
     trackJob(json)
     publishQueue()
 }
@@ -445,6 +468,7 @@ private boolean validRoomName(String value) {
 }
 
 private void publishRooms() {
+    clearSelection()
     def names = (state.rooms ?: [:]).values().collect { it.name }.sort()
     sendIfChanged("availableRooms", names.join(", "))
 }
@@ -732,13 +756,106 @@ def assignFavoriteButton(buttonNumber, String name) {
     Map bindings = (state.favoriteButtons ?: [:]) + [:]
     bindings[slot.toString()] = key
     state.favoriteButtons = bindings
-    sendIfChanged("numberOfButtons", 13)
     if (!device.currentValue("lastJobResult")) sendIfChanged("lastJobResult", "No job submitted")
     if (infoEnable) log.info "Assigned button ${slot} to ${state.favorites[key].name}"
 }
 
+// Room buttons are keyed to numeric region IDs, independent of alphabetical order.
+private Map selectableRooms() {
+    Map slots = [:]
+    (state.rooms ?: [:]).each { key, room ->
+        Integer id = safeInt(room.regionId, -1)
+        if (id >= 0 && id <= 999 && id.toString() == room.regionId) slots[id + 24] = room
+    }
+    return slots
+}
+
+private void publishSelection() {
+    Map slots = selectableRooms()
+    sendIfChanged("numberOfButtons", slots ? slots.keySet().max() : 23)
+    List names = []
+    List html = []
+    for (def id in (state.selectedRegions ?: [])) {
+        def room = state.rooms.values().find { it.regionId == id }
+        if (!room) continue
+        names << room.name
+        String escaped = room.name.replace("&","&amp;").replace("<","&lt;").replace(">","&gt;")
+        html << "<span class='rr-${id}'>${names.size()}. ${escaped}</span>".toString()
+    }
+    sendIfChanged("roomSelection", names ? names.join(", ") : "None")
+    sendIfChanged("selectionTile", html ? html.join(" &nbsp; ") : "Tap rooms or add a Favorite")
+}
+
+def clearSelection() {
+    state.selectedRegions = []
+    publishSelection()
+}
+
+def toggleRoom(String name) {
+    def room = state.rooms?.get(name?.trim()?.toLowerCase())
+    if (!room) {
+        jobError("Unknown room. Check availableRooms.")
+        return
+    }
+    List ids = (state.selectedRegions ?: []) + []
+    if (ids.contains(room.regionId)) ids = ids - [room.regionId]
+    else ids << room.regionId
+    state.selectedRegions = ids
+    publishSelection()
+}
+
+def addFavoriteToSelection(String name) {
+    def favorite = state.favorites?.get(name?.trim()?.toLowerCase())
+    if (!favorite) {
+        jobError("Unknown Favorite. Check availableFavorites.")
+        return
+    }
+    Map body = checkedMission(favorite.mission)
+    if (!body) return
+    List ids = (state.selectedRegions ?: []) + []
+    for (def region in body.regions) {
+        if (!state.rooms.values().any { it.regionId == region.region_id }) {
+            jobError("Favorite contains an unregistered room. Selection unchanged.")
+            return
+        }
+        if (!ids.contains(region.region_id)) ids << region.region_id
+    }
+    state.selectedRegions = ids
+    publishSelection()
+}
+
+def startSelection() {
+    List ids = state.selectedRegions ?: []
+    if (!ids) {
+        jobError("Select rooms first.")
+        return
+    }
+    List names = []
+    for (def id in ids) {
+        def room = state.rooms.values().find { it.regionId == id }
+        if (!room) {
+            jobError("Room mappings changed. Review the selection.")
+            return
+        }
+        names << room.name
+    }
+    Map job = resolveRooms(names.join(","))
+    if (job && job.mission.regions.collect { it.region_id } == ids &&
+        submitMission(job.mission, names.join(", "))) clearSelection()
+}
+
 def push(buttonNumber) {
     Integer slot = safeInt(buttonNumber, 0)
+    if (slot == 14) { clearSelection(); return }
+    if (slot == 15) { startSelection(); return }
+    if (slot >= 16 && slot <= 23) {
+        addFavoriteToSelection(state.favoriteButtons?.get((slot - 15).toString()))
+        return
+    }
+    if (slot >= 24) {
+        toggleRoom(selectableRooms()[slot]?.name)
+        return
+    }
     String key = state.favoriteButtons?.get(slot.toString())
     if (slot < 1 || slot > 13 || (slot <= 8 && !key)) {
         jobError("Unassigned dashboard button.")
@@ -793,12 +910,12 @@ private void cancelJobs(String reason) {
     publishQueue()
 }
 
-private void submitMission(def mission, String label) {
+private boolean submitMission(def mission, String label) {
     Map body = checkedMission(mission)
-    if (!body) return
+    if (!body) return false
     if (!restIP || !restPort) {
         jobError("Set the Rest980 server and port before cleaning.")
-        return
+        return false
     }
     String mode = settings?.busyMode ?: "Queue"
     Map job = [body: body, label: label, mode: mode]
@@ -807,17 +924,18 @@ private void submitMission(def mission, String label) {
             cancelJobs("Replacing job")
         } else if (mode != "Queue") {
             jobError("Robot busy or request pending.")
-            return
+            return false
         }
     }
     List waiting = state.waitingJobs ?: []
     if (waiting.size() >= 8) {
         jobError("Queue full (8 waiting jobs).")
-        return
+        return false
     }
     state.waitingJobs = waiting + [job]
     publishQueue()
     if (!state.activeJob && !state.checkToken) checkNextJob()
+    return state.activeJob || state.checkToken != null
 }
 
 // A fresh read also detects jobs started outside Hubitat between scheduled polls.
@@ -882,9 +1000,134 @@ def handleJobCheck(resp, data) {
         return
     }
     state.waitingJobs = waiting.drop(1)
-    state.activeJob = [label:job.label, counts:counts, since:now()]
+    state.activeJob = [label:job.label, counts:counts, since:now(),
+        mapId:body.pmap_id, regions:body.regions.collect { it.region_id }]
     publishQueue()
     postMission(body, job.label)
+}
+
+/* ------------------------- Observed mission history ------------------------- */
+
+// Use the robot's mission ID across pauses, recharges and driver initialization.
+// Only count an outcome observed for the same mission. The queue has its own
+// readiness checks and never starts work from this history.
+private void observeHistory(Map snapshot) {
+    Map counts = missionCounts(snapshot.bbmssn)
+    if (!counts) return
+    sendIfChanged("successfulMissions", counts.ok)
+    sendIfChanged("canceledMissions", counts.cancelled)
+    sendIfChanged("failedMissions", counts.failed)
+
+    def m = snapshot.cleanMissionStatus
+    if (!(m instanceof Map) || !validId(m.missionId)) return
+    Map pending = state.observedMission
+    if (pending && pending.id != m.missionId) {
+        state.observedMission = null
+        pending = null
+    }
+    if (m.cycle == "clean") {
+        if (!pending && state.lastRecordedMission != m.missionId &&
+            m.phase in ["run", "stop", "charge", "hmMidMsn", "hmPostMsn", "evac"]) {
+            Long started = m.mssnStrtTm instanceof Number ? m.mssnStrtTm.longValue() * 1000L : 0L
+            Long seen = now()
+            if (started <= 0 || started > seen || seen - started > 86400000L) started = seen
+            pending = [id:m.missionId, started:started, counts:counts, label:"Cleaning", rooms:[]]
+        }
+        if (pending && !pending.rooms) {
+            Map details = observedRooms(snapshot, m)
+            if (details) pending = pending + details
+        }
+        if (pending && state.observedMission != pending) state.observedMission = pending
+        return
+    }
+    if (!pending || m.cycle != "none") return
+    Map delta = counts.collectEntries { key, value -> [(key): value - pending.counts[key]] }
+    if (delta.values().every { it == 0 }) return
+    state.observedMission = null
+    state.lastRecordedMission = pending.id
+    if (delta.values().any { it < 0 } || delta.values().sum() != 1) return
+
+    Long ended = now()
+    String outcome = delta.ok ? "Completed" : (delta.cancelled ? "Canceled" : "Failed")
+    Map entry = [label:pending.label, outcome:outcome, ended:ended, started:pending.started,
+        minutes:Math.max(0L, ended - pending.started).intdiv(60000L), rooms:pending.rooms,
+        mapId:pending.mapId]
+    state.missionHistory = ([entry] + (state.missionHistory ?: [])).take(20)
+    if (delta.ok) {
+        state.lastSuccessfulMission = entry
+        Map cleaned = (state.roomCompletions ?: [:]) + [:]
+        entry.rooms.each { room -> cleaned[room.id] = [mapId:entry.mapId, ended:ended] }
+        if (entry.rooms) state.roomCompletions = cleaned
+    }
+    publishHistory()
+}
+
+private Map observedRooms(Map snapshot, Map m) {
+    def cmd = snapshot.lastCommand
+    if (!(cmd instanceof Map) || cmd.command != "start" || !validId(cmd.pmap_id) ||
+        !(cmd.time instanceof Number) || !(m.mssnStrtTm instanceof Number) ||
+        Math.abs(m.mssnStrtTm.longValue() - cmd.time.longValue()) > 120L ||
+        !(cmd.regions instanceof List) || !cmd.regions) return null
+    List rooms = []
+    for (def region in cmd.regions) {
+        if (!(region instanceof Map) || region.type != "rid" || !(region.region_id instanceof String) ||
+            !(region.region_id ==~ /[0-9]+/)) return null
+        def room = (state.rooms ?: [:]).values().find {
+            it.pmapId == cmd.pmap_id && it.regionId == region.region_id
+        }
+        rooms << [id:region.region_id, name:room?.name ?: "Room ${region.region_id}".toString()]
+    }
+    Map job = state.activeJob
+    boolean matches = job && cmd.initiator == "localApp" && job.mapId == cmd.pmap_id &&
+        job.regions == rooms.collect { it.id } && (!job.id || job.id == m.missionId)
+    return [label:matches ? job.label : rooms.collect { it.name }.join(", "), rooms:rooms, mapId:cmd.pmap_id]
+}
+
+private String historyTime(Long ms) {
+    def fmt = new SimpleDateFormat("yyyy-MM-dd HH:mm")
+    if (location?.timeZone) fmt.setTimeZone(location.timeZone)
+    return fmt.format(new Date(ms))
+}
+
+private String historyLine(Map entry) {
+    return "${historyTime(entry.ended)} | ${entry.outcome} | ${entry.label} | ${entry.minutes} min"
+}
+
+private void publishHistory() {
+    List history = state.missionHistory ?: []
+    if (history) {
+        Map latest = history[0]
+        sendIfChanged("lastMission", historyLine(latest))
+        sendIfChanged("lastMissionOutcome", latest.outcome)
+        sendIfChanged("lastMissionMinutes", latest.minutes, "min")
+    }
+    Map success = state.lastSuccessfulMission
+    if (success) {
+        sendIfChanged("lastSuccessfulJob", success.label)
+        sendIfChanged("lastCompletedAt", historyTime(success.ended))
+    }
+}
+
+def listMissionHistory() {
+    List history = state.missionHistory ?: []
+    if (!history) log.info "No confirmed missions recorded yet."
+    history.each { entry ->
+        String names = entry.rooms.collect { it.name }.join(", ")
+        log.info historyLine(entry) + (names && names != entry.label ? " | ${names}" : "")
+    }
+}
+
+def lastCleaned(String name) {
+    def room = state.rooms?.get(name?.trim()?.toLowerCase())
+    if (!room) {
+        log.warn "Unknown room. Check availableRooms."
+        return
+    }
+    def record = state.roomCompletions?.get(room.regionId)
+    String stamp = record?.mapId == room.pmapId ? historyTime(record.ended) : "No recorded success"
+    String result = "${room.name}: ${stamp}"
+    sendIfChanged("roomLastCleaned", result)
+    log.info result
 }
 
 // Require exactly one success since dispatch. Docking, pausing and idle alone
